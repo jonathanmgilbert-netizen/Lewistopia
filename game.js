@@ -24,8 +24,8 @@ function map(){
  for(let i=0;i<10;i++){let {edge}=coast[(offset+Math.floor(i*coast.length/10))%coast.length],type=typesPort[i];v[edge.a].port=type;v[edge.b].port=type;ports.push({a:edge.a,b:edge.b,type})}
  return {v,e,tiles,ports};
 }
-function player(name,bot=false){return {name:name.slice(0,22),bot,token:id(),hand:[0,0,0,0,0],points:0,guards:0,cards:[],cardRounds:[],used:false}}
-function create(name,bots){let p=player(name),g={...map(),p:[p],host:p.token,phase:'lobby',turn:0,round:1,dice:null,rollCounts:Array(13).fill(0),rolled:false,storm:-1,discard:[],logs:[],offer:null,winner:null,setup:[],si:0,anchor:null};for(let i=0;i<bots;i++)g.p.push(player(['Rowan','Mira','Alden'][i],true));return g}
+function player(name,bot=false){return {name:name.slice(0,22),bot,token:id(),hand:[0,0,0,0,0],points:0,guards:0,cards:[],cardRounds:[],used:false,totalTurnMs:0,lastTurnMs:0}}
+function create(name,bots){let p=player(name),g={...map(),p:[p],host:p.token,phase:'lobby',turn:0,round:1,dice:null,rollCounts:Array(13).fill(0),diceEventSeq:0,diceEvents:[],turnStartedAt:null,rolled:false,storm:-1,discard:[],logs:[],offer:null,winner:null,setup:[],si:0,anchor:null};for(let i=0;i<bots;i++)g.p.push(player(['Rowan','Mira','Alden'][i],true));return g}
 function log(g,s){g.logs.unshift(s);g.logs=g.logs.slice(0,35)}
 function placed(g,i){return g.v[i].p!==undefined}
 function canOut(g,i,p,setup=false){let v=g.v[i];return !!v&&!placed(g,i)&&!v.n.some(n=>placed(g,n))&&(setup||v.e.some(e=>g.e[e].p===p))}
@@ -36,13 +36,17 @@ function gain(p,i,n=1){p.hand[i]+=n}
 function score(g,p){let n=g.v.reduce((s,v)=>s+(v.p===p?(v.level===2?2:1):0),0);return n+(g.p[p].points||0)+(g.route===p?2:0)+(g.guard===p?2:0)}
 function longest(g,p){let best=0;function go(v,seen){best=Math.max(best,seen.size);if(seen.size&&placed(g,v)&&g.v[v].p!==p)return;for(let j of g.v[v].e)if(g.e[j].p===p&&!seen.has(j)){let e=g.e[j];go(e.a===v?e.b:e.a,new Set([...seen,j]))}}for(let i=0;i<g.v.length;i++)if(g.v[i].e.some(j=>g.e[j].p===p))go(i,new Set());return best}
 function award(g){for(const [key,vals,min] of [['route',g.p.map((_,i)=>longest(g,i)),5],['guard',g.p.map(p=>p.guards),3]]){let max=Math.max(...vals),w=vals.map((v,i)=>v===max?i:-1).filter(i=>i>=0);g[key]=max<min?null:w.length===1?w[0]:w.includes(g[key])?g[key]:null}}
-function win(g){award(g);if(g.phase==='play'&&score(g,g.turn)>=12){g.phase='finished';g.winner=g.turn;log(g,g.p[g.turn].name+' united Lewistopia!')}}
-function setupNext(g){g.anchor=null;g.si++;if(g.si>=g.setup.length){g.phase='play';g.turn=g.firstPlayer??0;g.rolled=false;log(g,'The expedition begins. Roll to harvest.')}else g.turn=g.setup[g.si]}
+// All turn times are measured by the server, not by individual browser clocks.
+function startTurnClock(g,now=Date.now()){g.turnStartedAt=now}
+function finishTurnClock(g,now=Date.now()){if(!Number.isFinite(g.turnStartedAt))return;let p=g.p[g.turn],elapsed=Math.max(0,now-g.turnStartedAt);p.lastTurnMs=elapsed;p.totalTurnMs=(p.totalTurnMs||0)+elapsed;g.turnStartedAt=null}
+function recordDice(g,p,dice,opening=false){let id=(g.diceEventSeq||0)+1;g.diceEventSeq=id;g.diceEvents=[...(g.diceEvents||[]),{id,player:p,dice:[...dice],opening,seven:!opening&&dice[0]+dice[1]===7}].slice(-64)}
+function win(g){award(g);if(g.phase==='play'&&score(g,g.turn)>=12){finishTurnClock(g);g.phase='finished';g.winner=g.turn;log(g,g.p[g.turn].name+' united Lewistopia!')}}
+function setupNext(g){g.anchor=null;g.si++;if(g.si>=g.setup.length){g.phase='play';g.turn=g.firstPlayer??0;g.rolled=false;startTurnClock(g);log(g,'The expedition begins. Roll to harvest.')}else g.turn=g.setup[g.si]}
 function start(g){if(g.p.length<2)throw Error('At least two seats required.');g.phase='rolloff';g.rolloff={stage:1,eligible:[...g.p.keys()],rolls:{},history:[],winner:null};g.turn=0;log(g,'Roll two dice to determine who builds first.')}
 function openingRoll(g,p){
  const r=g.rolloff;
  if(!r.eligible.includes(p)||r.rolls[p])throw Error('You are not eligible to roll again.');
- const dice=[1+rnd(6),1+rnd(6)];r.rolls[p]=dice;log(g,g.p[p].name+' rolled '+(dice[0]+dice[1])+' for first pick.');
+ const dice=[1+rnd(6),1+rnd(6)];recordDice(g,p,dice,true);r.rolls[p]=dice;log(g,g.p[p].name+' rolled '+(dice[0]+dice[1])+' for first pick.');
  if(!r.eligible.every(i=>r.rolls[i]))return;
  let totals=r.eligible.map(i=>r.rolls[i][0]+r.rolls[i][1]),high=Math.max(...totals),tied=r.eligible.filter((_,i)=>totals[i]===high);
  r.history.push({stage:r.stage,rolls:{...r.rolls}});
@@ -64,7 +68,7 @@ function submitDiscard(g,p,counts){
 function cardRound(p,i){return p.cardRounds?.[i]||0}
 function cardReady(g,p,i){return !!p.cards[i]&&g.round>cardRound(p,i)}
 function alignCardRounds(p){p.cardRounds=p.cards.map((_,i)=>cardRound(p,i))}
-function roll(g){let a=1+rnd(6),b=1+rnd(6),n=a+b;g.dice=[a,b];if(!Array.isArray(g.rollCounts))g.rollCounts=Array(13).fill(0);g.rollCounts[n]=(g.rollCounts[n]||0)+1;g.lastRoll={dice:[a,b],player:g.turn,round:g.round};g.rolled=true;g.discard=g.p.map(()=>0);log(g,g.p[g.turn].name+' rolled '+n+'.');
+function roll(g){let a=1+rnd(6),b=1+rnd(6),n=a+b;g.dice=[a,b];recordDice(g,g.turn,g.dice);if(!Array.isArray(g.rollCounts))g.rollCounts=Array(13).fill(0);g.rollCounts[n]=(g.rollCounts[n]||0)+1;g.lastRoll={dice:[a,b],player:g.turn,round:g.round};g.rolled=true;g.discard=g.p.map(()=>0);log(g,g.p[g.turn].name+' rolled '+n+'.');
  if(n===7){g.effectSeq=(g.effectSeq||0)+1;g.sevenEvents=[...(g.sevenEvents||[]),{id:g.effectSeq,player:g.turn,round:g.round}].slice(-32);g.stormPending=true;g.discard=g.p.map(p=>{let total=p.hand.reduce((a,b)=>a+b,0);return total>7?Math.floor(total/2):0});
   for(let i=0;i<g.p.length;i++){if(g.p[i].bot&&g.discard[i]){let hand=[...g.p[i].hand],counts=hand.map(()=>0);for(let j=0;j<g.discard[i];j++){let best=hand.indexOf(Math.max(...hand));hand[best]--;counts[best]++}submitDiscard(g,i,counts)}}
   if(pendingDiscards(g))log(g,'Waiting for required supply discards.');
@@ -77,6 +81,7 @@ function action(g,p,act,d={}){
  if(act==='join')throw Error('Invalid action.');
  if(act==='start'||act==='bot'||act==='remove'){if(g.phase!=='lobby'||me.token!==g.host)throw Error('Only the host may edit the lobby.');if(act==='start')start(g);if(act==='bot'){if(g.p.length>=4)throw Error('Room full.');g.p.push(player(['Rowan','Mira','Alden'][g.p.filter(p=>p.bot).length],true))}if(act==='remove'){if(!(g.p[i]&&g.p[i].bot))throw Error('Only computer seats can be removed.');g.p.splice(i,1)}return}
  if(g.phase==='rolloff'){if(act!=='rolloff')throw Error('Complete the opening dice roll first.');openingRoll(g,p);return}
+ if(g.phase==='play'&&!Number.isFinite(g.turnStartedAt))startTurnClock(g);
  if(act==='discard'){submitDiscard(g,p,d.counts);return}
  if(pendingDiscards(g))throw Error('Wait for all required supply discards.');
  if(act==='answer'){let o=g.offer;if(!o||o.to!==p)throw Error('No trade for you.');if(d.accept){let from=g.p[o.from];if(from.hand[o.give]<o.count||me.hand[o.want]<o.qty)throw Error('Not enough supplies.');from.hand[o.give]-=o.count;gain(me,o.give,o.count);me.hand[o.want]-=o.qty;gain(from,o.want,o.qty);log(g,me.name+' accepted a trade.')}else log(g,me.name+' declined a trade.');g.offer=null;return}
@@ -87,7 +92,7 @@ function action(g,p,act,d={}){
  if(act==='roll'&&!g.rolled){roll(g);return}
  if(!g.rolled&&!(act==='card'&&me.cards[i]==='patrol'))throw Error('Roll first.');
  if(act==='cancelTrade'){if(g.offer&&g.offer.from===p)g.offer=null;return}
- if(act==='end'){g.offer=null;g.turn=(p+1)%g.p.length;if(g.turn===(g.firstPlayer??0))g.round++;g.rolled=false;g.dice=null;g.p[g.turn].used=false;log(g,g.p[g.turn].name+'’s turn.');return}
+ if(act==='end'){let now=Date.now();finishTurnClock(g,now);g.offer=null;g.turn=(p+1)%g.p.length;startTurnClock(g,now);if(g.turn===(g.firstPlayer??0))g.round++;g.rolled=false;g.dice=null;g.p[g.turn].used=false;log(g,g.p[g.turn].name+'’s turn.');return}
  if(COST[act]){if(!affordable(me,COST[act]))throw Error('Not enough supplies.');let count=g.v.filter(v=>v.p===p&&v.level===1).length,towns=g.v.filter(v=>v.p===p&&v.level===2).length;
  if(act==='trail'){if(!canTrail(g,i,p)||g.e.filter(e=>e.p===p).length>=LIMITS.trail)throw Error('Invalid trail.');g.e[i].p=p}
  if(act==='outpost'){if(!canOut(g,i,p)||count>=LIMITS.outpost)throw Error('Invalid chapel.');g.v[i].p=p;g.v[i].level=1}
@@ -120,4 +125,4 @@ function bots(g){
  let target=opts.find(([a,i,ok])=>ok&&i!==undefined&&i>=0);if(target){let want=COST[target[0]].findIndex((n,i)=>n>me.hand[i]),give=me.hand.findIndex((n,i)=>i!==want&&n>=rate(g,p,i)+1);if(want>=0&&give>=0){action(g,p,'bank',{give,want});continue}}break}
  if(g.phase==='play'){if(g.stormPending)action(g,p,'storm',{i:g.tiles.findIndex((_,i)=>i!==g.storm)});action(g,p,'end')}
  }}
-function view(g,token){let you=g.p.findIndex(p=>p.token===token);return {...g,host:g.host===token,you,p:g.p.map((p,i)=>({name:p.name,bot:p.bot,hand:i===you?p.hand:null,total:p.hand.reduce((a,b)=>a+b,0),cards:i===you?p.cards:[],cardReadyRounds:i===you?p.cards.map((_,j)=>cardRound(p,j)+1):[],cardCount:p.cards.length,remaining:pieceStock(g,i),trailCount:g.e.filter(e=>e.p===i).length,longestTrail:longest(g,i),points:score(g,i),guards:p.guards,used:p.used})),legal:['setup','play'].includes(g.phase)&&you===g.turn&&!pendingDiscards(g)?{outpost:g.v.map((v,i)=>canOut(g,i,you,g.phase==='setup')?i:-1).filter(i=>i>=0),trail:g.e.map((e,i)=>canTrail(g,i,you,g.phase==='setup'?g.anchor:null)?i:-1).filter(i=>i>=0),town:g.v.map((v,i)=>v.p===you&&v.level===1?i:-1).filter(i=>i>=0)}:{}}}
+function view(g,token){let you=g.p.findIndex(p=>p.token===token);return {...g,serverNow:Date.now(),host:g.host===token,you,p:g.p.map((p,i)=>({name:p.name,bot:p.bot,hand:i===you?p.hand:null,total:p.hand.reduce((a,b)=>a+b,0),cards:i===you?p.cards:[],cardReadyRounds:i===you?p.cards.map((_,j)=>cardRound(p,j)+1):[],cardCount:p.cards.length,remaining:pieceStock(g,i),trailCount:g.e.filter(e=>e.p===i).length,longestTrail:longest(g,i),points:score(g,i),guards:p.guards,used:p.used,totalTurnMs:p.totalTurnMs||0,lastTurnMs:p.lastTurnMs||0})),legal:['setup','play'].includes(g.phase)&&you===g.turn&&!pendingDiscards(g)?{outpost:g.v.map((v,i)=>canOut(g,i,you,g.phase==='setup')?i:-1).filter(i=>i>=0),trail:g.e.map((e,i)=>canTrail(g,i,you,g.phase==='setup'?g.anchor:null)?i:-1).filter(i=>i>=0),town:g.v.map((v,i)=>v.p===you&&v.level===1?i:-1).filter(i=>i>=0)}:{}}}
